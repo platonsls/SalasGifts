@@ -434,7 +434,7 @@ async def group_events(m):
             # The event may have been ended after issue_ticket committed but
             # before this reply was sent. Do not announce a ticket for a closed raffle.
             current_chat = await chat_row(m.chat.id)
-            if result.get("winners") is not None or (current_chat and current_chat["raffle_on"]):
+            if result.get("winners") is None and current_chat and current_chat["raffle_on"]:
                 try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {result['user_count']}.")
                 except Exception: pass
         elif result["reason"]=="user_limit":
