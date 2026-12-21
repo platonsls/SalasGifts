@@ -1,0 +1,223 @@
+import asyncio, logging, os, random, time
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart, Command
+from aiogram.types import Message, CallbackQuery
+from aiogram.enums import ChatType
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from dotenv import load_dotenv
+import aiosqlite
+
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN")
+DB = os.getenv("DB_PATH", "salasgifts.db")
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required")
+logging.basicConfig(level=logging.INFO)
+bot = Bot(TOKEN)
+dp = Dispatcher()
+pending = {}
+timers = {}
+
+async def db_exec(sql, args=(), fetch=False):
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute(sql, args)
+        if fetch:
+            result = await cur.fetchall()
+        else:
+            result = None
+        await db.commit()
+        return result
+
+async def init_db():
+    await db_exec("""CREATE TABLE IF NOT EXISTS chats(
+        chat_id INTEGER PRIMARY KEY, title TEXT, admin_id INTEGER,
+        raffle_on INTEGER DEFAULT 0, description TEXT DEFAULT '',
+        ticket_limit INTEGER DEFAULT 20, winners INTEGER DEFAULT 1,
+        bump_on INTEGER DEFAULT 0, bump_seconds INTEGER DEFAULT 180,
+        bump_prize TEXT DEFAULT '')""")
+    await db_exec("""CREATE TABLE IF NOT EXISTS tickets(
+        chat_id INTEGER, user_id INTEGER, username TEXT, count INTEGER DEFAULT 0,
+        PRIMARY KEY(chat_id,user_id))""")
+    await db_exec("""CREATE TABLE IF NOT EXISTS selected(
+        user_id INTEGER PRIMARY KEY, chat_id INTEGER)""")
+
+async def chat_row(cid):
+    async with aiosqlite.connect(DB) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM chats WHERE chat_id=?", (cid,))
+        return await cur.fetchone()
+
+async def selected(uid):
+    rows = await db_exec("SELECT chat_id FROM selected WHERE user_id=?", (uid,), True)
+    return rows[0][0] if rows else None
+
+async def setv(cid, field, value):
+    allowed = {"raffle_on","description","ticket_limit","winners","bump_on","bump_seconds","bump_prize"}
+    if field not in allowed: return
+    await db_exec(f"UPDATE chats SET {field}=? WHERE chat_id=?", (value,cid))
+
+def main_kb():
+    b=InlineKeyboardBuilder()
+    b.button(text="⚙️ Настройки", callback_data="settings")
+    b.button(text="📊 Статистика", callback_data="stats")
+    b.button(text="➕ Как подключить группу", callback_data="connect")
+    b.adjust(1)
+    return b.as_markup()
+
+def settings_kb(c):
+    b=InlineKeyboardBuilder()
+    b.button(text=f"🎟️ Лотерея: {'ВКЛ' if c['raffle_on'] else 'ВЫКЛ'}",callback_data="toggle_raffle")
+    b.button(text=f"⚔️ Перебивы: {'ВКЛ' if c['bump_on'] else 'ВЫКЛ'}",callback_data="toggle_bump")
+    b.button(text=f"Лимит билетов: {c['ticket_limit'] or 'без лимита'}",callback_data="limit")
+    b.button(text=f"Количество победителей: {c['winners']}",callback_data="winners")
+    b.button(text="📝 Описание лотереи",callback_data="description")
+    b.button(text=f"⏱️ Длительность перебива: {c['bump_seconds']} сек.",callback_data="duration")
+    b.button(text="🎁 Приз перебива",callback_data="prize")
+    b.button(text="📣 Опубликовать условия",callback_data="publish")
+    b.adjust(1)
+    return b.as_markup()
+
+@dp.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
+async def start(m):
+    await m.answer("🎁 <b>SalasGifts</b>\nДобавьте бота в группу, отключите Privacy Mode через @BotFather, выдайте права администратора и выполните /setup в группе. Затем настройте ивенты здесь.",parse_mode="HTML, reply_markup=main_kb())
+
+@dp.message(Command("setup"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
+async def setup(m):
+    if not m.from_user: return
+    member=await bot.get_chat_member(m.chat.id,m.from_user.id)
+    if member.status not in ("administrator","creator"):
+        return await m.reply("Настроить бота может только администратор группы.")
+    await db_exec("""INSERT INTO chats(chat_id,title,admin_id) VALUES(?,?,?)
+        ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,admin_id=excluded.admin_id""",
+        (m.chat.id,m.chat.title or "Группа",m.from_user.id))
+    await db_exec("INSERT INTO selected(user_id,chat_id) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id",(m.from_user.id,m.chat.id))
+    await m.reply("✅ Группа подключена. Откройте ЛС с ботом и нажмите /start.")
+    try: await bot.send_message(m.from_user.id,"Группа подключена. Настройки доступны ниже.",reply_markup=main_kb())
+    except Exception: pass
+
+@dp.callback_query(F.data == "connect")
+async def connect(c):
+    await c.message.answer("Добавьте меня в группу, выдайте права администратора и выполните /setup от имени администратора.")
+    await c.answer()
+
+@dp.callback_query(F.data == "settings")
+async def settings(c):
+    cid=await selected(c.from_user.id)
+    row=await chat_row(cid) if cid else None
+    if not row or row["admin_id"] != c.from_user.id:
+        await c.answer("Сначала выполните /setup в своей группе.",show_alert=True); return
+    await c.message.answer(f"⚙️ Настройки: {row['title']}",reply_markup=settings_kb(row))
+    await c.answer()
+
+@dp.callback_query(F.data == "stats")
+async def stats(c):
+    cid=await selected(c.from_user.id)
+    if not cid: await c.answer("Сначала подключите группу.",show_alert=True); return
+    rows=await db_exec("SELECT COUNT(*),COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,),True)
+    await c.message.answer(f"📊 Участников: {rows[0][0]}\n🎟️ Билетов: {rows[0][1]}")
+    await c.answer()
+
+@dp.callback_query(F.data.startswith(("toggle_","limit","winners","description","duration","prize","publish")))
+async def actions(c):
+    cid=await selected(c.from_user.id); row=await chat_row(cid) if cid else None
+    if not row or row["admin_id"] != c.from_user.id:
+        await c.answer("Нет подключённой группы.",show_alert=True); return
+    action=c.data
+    if action=="toggle_raffle": await setv(cid,"raffle_on",1-row["raffle_on"])
+    elif action=="toggle_bump": await setv(cid,"bump_on",1-row["bump_on"])
+    elif action in ("limit","winners","description","duration","prize"):
+        pending[c.from_user.id]=(action,cid)
+        prompts={"limit":"Лимит билетов на участника (0 = без лимита):","winners":"Количество победителей (1–20):","description":"Описание лотереи (отправьте - чтобы очистить):","duration":"Длительность перебива в секундах (например 180):","prize":"Название приза перебива (или - чтобы очистить):"}
+        await c.message.answer(prompts[action]); await c.answer(); return
+    elif action=="publish":
+        row=await chat_row(cid)
+        text="🎁 <b>SalasGifts — условия ивентов</b>\n\n"
+        if row["raffle_on"]:
+            text+="🎟️ <b>ЛОТЕРЕЯ</b>\n"+(row["description"] or "Участвуйте и получайте билеты за сообщения.")+f"\nЗа каждое сообщение: 1 билет\nЛимит: {row['ticket_limit'] or 'без лимита'}\nПобедителей: {row['winners']}\n\n"
+        if row["bump_on"]:
+            text+=f"⚔️ <b>ПЕРЕБИВЫ</b>\nУдержите последнее сообщение {row['bump_seconds']} секунд и победите.\n"
+            if row["bump_prize"]: text+="Приз: "+row["bump_prize"]
+        await bot.send_message(cid,text,parse_mode="HTML")
+    row=await chat_row(cid)
+    await c.message.answer("⚙️ Настройки",reply_markup=settings_kb(row))
+    await c.answer()
+
+@dp.message(F.chat.type == ChatType.PRIVATE)
+async def private_values(m):
+    if not m.from_user or m.from_user.id not in pending or not m.text: return
+    action,cid=pending.pop(m.from_user.id)
+    try:
+        if action in ("limit","winners","duration"):
+            n=int(m.text)
+            if action=="limit" and n<0: raise ValueError()
+            if action=="winners" and not 1<=n<=20: raise ValueError()
+            if action=="duration" and not 10<=n<=86400: raise ValueError()
+            field={"limit":"ticket_limit","winners":"winners","duration":"bump_seconds"}[action]
+            await setv(cid,field,n)
+        else:
+            field={"description":"description","prize":"bump_prize"}[action]
+            await setv(cid,field,"" if m.text.strip()=="-" else m.text[:1000])
+    except ValueError:
+        await m.answer("Некорректное значение. Откройте настройки и попробуйте снова."); return
+    await m.answer("✅ Сохранено.",reply_markup=settings_kb(await chat_row(cid)))
+
+async def bump_clock(cid, uid, name, msgid, duration):
+    countdown=None
+    started=time.monotonic()
+    try:
+        while True:
+            left=max(0,duration-int(time.monotonic()-started))
+            if left==30:
+                try: await bot.send_message(cid,f"⚠️ Осталось 30 секунд до победы {name}!",reply_to_message_id=msgid)
+                except Exception: pass
+            if left<=10:
+                if countdown is None:
+                    try:
+                        m=await bot.send_message(cid,f"🏆 Победа через {left} сек. — {name}",reply_to_message_id=msgid)
+                        countdown=m.message_id
+                    except Exception: pass
+                elif countdown:
+                    try: await bot.edit_message_text(f"🏆 Победа через {left} сек. — {name}",chat_id=cid,message_id=countdown)
+                    except Exception: pass
+            if left<=0:
+                try: await bot.send_message(cid,f"🏆 <b>Победа в перебивах!</b>\n{name} удержал последнее сообщение.",reply_to_message_id=msgid,parse_mode="HTML")
+                except Exception: pass
+                return
+            await asyncio.sleep(1)
+    except asyncio.CancelledError:
+        if countdown:
+            try: await bot.edit_message_text("↩️ Перебив обновлён.",chat_id=cid,message_id=countdown)
+            except Exception: pass
+        raise
+
+@dp.message(F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
+async def group_events(m):
+    if not m.from_user or m.from_user.is_bot: return
+    c=await chat_row(m.chat.id)
+    if not c or not m.text or m.text.startswith("/"): return
+    u=m.from_user
+    name="@"+u.username if u.username else u.full_name
+    if c["raffle_on"]:
+        rows=await db_exec("SELECT count FROM tickets WHERE chat_id=? AND user_id=?",(m.chat.id,u.id),True)
+        old=rows[0][0] if rows else 0
+        if not c["ticket_limit"] or old<c["ticket_limit"]:
+            new=old+1
+            await db_exec("""INSERT INTO tickets(chat_id,user_id,username,count) VALUES(?,?,?,?)
+                ON CONFLICT(chat_id,user_id) DO UPDATE SET username=excluded.username,count=excluded.count""",(m.chat.id,u.id,name,new))
+            try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {new}.")
+            except Exception: pass
+        elif old==c["ticket_limit"]:
+            try: await m.reply(f"⚠️ Вы достигли лимита билетов: {old}.")
+            except Exception: pass
+    if c["bump_on"]:
+        task=timers.get(m.chat.id)
+        if task and not task.done(): task.cancel()
+        timers[m.chat.id]=asyncio.create_task(bump_clock(m.chat.id,u.id,name,m.message_id,int(c["bump_seconds"])))
+
+async def main():
+    await init_db()
+    logging.info("SalasGifts polling started")
+    await dp.start_polling(bot)
+
+if __name__=="__main__":
+    asyncio.run(main())
