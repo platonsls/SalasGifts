@@ -231,6 +231,15 @@ async def bump_clock(cid, uid, name, msgid, duration):
 @dp.message(F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def group_events(m):
     if not m.from_user or m.from_user.is_bot: return
+    # Owner is never an event participant.
+    if m.from_user.id == OWNER_ID: return
+    # Do not process administrators or the group creator at all.
+    try:
+        member = await bot.get_chat_member(m.chat.id, m.from_user.id)
+        if member.status in ("administrator", "creator"): return
+    except Exception:
+        # Fail closed: if Telegram membership cannot be checked, do not count the event.
+        return
     c=await chat_row(m.chat.id)
     if not c or not m.text or m.text.startswith("/"): return
     u=m.from_user
