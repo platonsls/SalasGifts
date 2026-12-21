@@ -10,6 +10,7 @@ import aiosqlite
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
 DB = os.getenv("DB_PATH", "salasgifts.db")
+OWNER_ID = int(os.getenv("OWNER_ID", "955851100"))
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 logging.basicConfig(level=logging.INFO)
@@ -21,14 +22,21 @@ timers = {}
 async def db_exec(sql, args=(), fetch=False):
     async with aiosqlite.connect(DB) as db:
         cur = await db.execute(sql, args)
-        if fetch:
-            result = await cur.fetchall()
-        else:
-            result = None
+        result = await cur.fetchall() if fetch else None
         await db.commit()
         return result
 
+async def is_allowed(uid):
+    if uid == OWNER_ID:
+        return True
+    rows = await db_exec("SELECT 1 FROM allowed_users WHERE user_id=?", (uid,), True)
+    return bool(rows)
+
+async def access_denied(target):
+    await target.answer("⛔ Доступ закрыт. Обратитесь к владельцу бота.")
+
 async def init_db():
+    os.makedirs(os.path.dirname(DB) or ".", exist_ok=True)
     await db_exec("""CREATE TABLE IF NOT EXISTS chats(
         chat_id INTEGER PRIMARY KEY, title TEXT, admin_id INTEGER,
         raffle_on INTEGER DEFAULT 0, description TEXT DEFAULT '',
@@ -40,6 +48,8 @@ async def init_db():
         PRIMARY KEY(chat_id,user_id))""")
     await db_exec("""CREATE TABLE IF NOT EXISTS selected(
         user_id INTEGER PRIMARY KEY, chat_id INTEGER)""")
+    await db_exec("""CREATE TABLE IF NOT EXISTS allowed_users(
+        user_id INTEGER PRIMARY KEY, added_by INTEGER)""")
 
 async def chat_row(cid):
     async with aiosqlite.connect(DB) as db:
@@ -79,11 +89,35 @@ def settings_kb(c):
 
 @dp.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def start(m):
-    await m.answer("🎁 <b>SalasGifts</b>\nДобавьте бота в группу, отключите Privacy Mode через @BotFather, выдайте права администратора и выполните /setup в группе. Затем настройте ивенты здесь.",parse_mode="HTML",reply_markup=main_kb())
+    if not await is_allowed(m.from_user.id):
+        return await access_denied(m)
+    owner_help = "\n\n👑 Управление доступом:\n/grant ID — разрешить доступ\n/revoke ID — запретить доступ" if m.from_user.id == OWNER_ID else ""
+    await m.answer("🎁 <b>SalasGifts</b>\nДобавьте бота в группу, отключите Privacy Mode через @BotFather, выдайте права администратора и выполните /setup в группе. Затем настройте ивенты здесь."+owner_help,parse_mode="HTML",reply_markup=main_kb())
+
+@dp.message(Command("grant"), F.chat.type == ChatType.PRIVATE)
+async def grant(m):
+    if m.from_user.id != OWNER_ID: return await access_denied(m)
+    parts=(m.text or "").split()
+    if len(parts)!=2 or not parts[1].isdigit(): return await m.answer("Использование: /grant TELEGRAM_ID")
+    uid=int(parts[1])
+    if uid==OWNER_ID: return await m.answer("Ты уже владелец.")
+    await db_exec("INSERT OR IGNORE INTO allowed_users(user_id,added_by) VALUES(?,?)",(uid,OWNER_ID))
+    await m.answer(f"✅ Доступ разрешён для ID {uid}.")
+
+@dp.message(Command("revoke"), F.chat.type == ChatType.PRIVATE)
+async def revoke(m):
+    if m.from_user.id != OWNER_ID: return await access_denied(m)
+    parts=(m.text or "").split()
+    if len(parts)!=2 or not parts[1].isdigit(): return await m.answer("Использование: /revoke TELEGRAM_ID")
+    uid=int(parts[1])
+    if uid==OWNER_ID: return await m.answer("Нельзя удалить владельца.")
+    await db_exec("DELETE FROM allowed_users WHERE user_id=?",(uid,))
+    pending.pop(uid,None)
+    await m.answer(f"✅ Доступ отозван для ID {uid}.")
 
 @dp.message(Command("setup"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def setup(m):
-    if not m.from_user: return
+    if not m.from_user or not await is_allowed(m.from_user.id): return
     member=await bot.get_chat_member(m.chat.id,m.from_user.id)
     if member.status not in ("administrator","creator"):
         return await m.reply("Настроить бота может только администратор группы.")
@@ -95,10 +129,16 @@ async def setup(m):
     try: await bot.send_message(m.from_user.id,"Группа подключена. Настройки доступны ниже.",reply_markup=main_kb())
     except Exception: pass
 
+@dp.callback_query()
+async def guard_callbacks(c):
+    if not await is_allowed(c.from_user.id):
+        await c.answer("⛔ Доступ закрыт.",show_alert=True)
+        return
+    await c.answer()
+
 @dp.callback_query(F.data == "connect")
 async def connect(c):
     await c.message.answer("Добавьте меня в группу, выдайте права администратора и выполните /setup от имени администратора.")
-    await c.answer()
 
 @dp.callback_query(F.data == "settings")
 async def settings(c):
@@ -107,7 +147,6 @@ async def settings(c):
     if not row or row["admin_id"] != c.from_user.id:
         await c.answer("Сначала выполните /setup в своей группе.",show_alert=True); return
     await c.message.answer(f"⚙️ Настройки: {row['title']}",reply_markup=settings_kb(row))
-    await c.answer()
 
 @dp.callback_query(F.data == "stats")
 async def stats(c):
@@ -115,7 +154,6 @@ async def stats(c):
     if not cid: await c.answer("Сначала подключите группу.",show_alert=True); return
     rows=await db_exec("SELECT COUNT(*),COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,),True)
     await c.message.answer(f"📊 Участников: {rows[0][0]}\n🎟️ Билетов: {rows[0][1]}")
-    await c.answer()
 
 @dp.callback_query(F.data.startswith(("toggle_","limit","winners","description","duration","prize","publish")))
 async def actions(c):
@@ -128,7 +166,7 @@ async def actions(c):
     elif action in ("limit","winners","description","duration","prize"):
         pending[c.from_user.id]=(action,cid)
         prompts={"limit":"Лимит билетов на участника (0 = без лимита):","winners":"Количество победителей (1–20):","description":"Описание лотереи (отправьте - чтобы очистить):","duration":"Длительность перебива в секундах (например 180):","prize":"Название приза перебива (или - чтобы очистить):"}
-        await c.message.answer(prompts[action]); await c.answer(); return
+        await c.message.answer(prompts[action]); return
     elif action=="publish":
         row=await chat_row(cid)
         text="🎁 <b>SalasGifts — условия ивентов</b>\n\n"
@@ -140,11 +178,11 @@ async def actions(c):
         await bot.send_message(cid,text,parse_mode="HTML")
     row=await chat_row(cid)
     await c.message.answer("⚙️ Настройки",reply_markup=settings_kb(row))
-    await c.answer()
 
 @dp.message(F.chat.type == ChatType.PRIVATE)
 async def private_values(m):
-    if not m.from_user or m.from_user.id not in pending or not m.text: return
+    if not m.from_user or not await is_allowed(m.from_user.id): return await access_denied(m)
+    if m.from_user.id not in pending or not m.text: return
     action,cid=pending.pop(m.from_user.id)
     try:
         if action in ("limit","winners","duration"):
@@ -173,8 +211,8 @@ async def bump_clock(cid, uid, name, msgid, duration):
             if left<=10:
                 if countdown is None:
                     try:
-                        m=await bot.send_message(cid,f"🏆 Победа через {left} сек. — {name}",reply_to_message_id=msgid)
-                        countdown=m.message_id
+                        msg=await bot.send_message(cid,f"🏆 Победа через {left} сек. — {name}",reply_to_message_id=msgid)
+                        countdown=msg.message_id
                     except Exception: pass
                 elif countdown:
                     try: await bot.edit_message_text(f"🏆 Победа через {left} сек. — {name}",chat_id=cid,message_id=countdown)
