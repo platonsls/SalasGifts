@@ -18,6 +18,7 @@ bot = Bot(TOKEN)
 dp = Dispatcher()
 pending = {}
 timers = {}
+bump_states = {}
 # Cache group member roles briefly to avoid one Telegram API call per message.
 member_role_cache = {}
 member_role_locks = {}
@@ -82,7 +83,14 @@ async def init_db():
         await db.commit()
     await db_exec("""CREATE TABLE IF NOT EXISTS tickets(
         chat_id INTEGER, user_id INTEGER, username TEXT, count INTEGER DEFAULT 0,
+        warning_count INTEGER DEFAULT 0,
         PRIMARY KEY(chat_id,user_id))""")
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute("PRAGMA table_info(tickets)")
+        ticket_columns = {r[1] for r in await cur.fetchall()}
+        if "warning_count" not in ticket_columns:
+            await db.execute("ALTER TABLE tickets ADD COLUMN warning_count INTEGER DEFAULT 0")
+        await db.commit()
     await db_exec("""CREATE TABLE IF NOT EXISTS selected(
         user_id INTEGER PRIMARY KEY, chat_id INTEGER)""")
     await db_exec("""CREATE TABLE IF NOT EXISTS user_chats(
@@ -129,6 +137,8 @@ def settings_kb(c):
     b.button(text=f"⏱️ Длительность перебива: {c['bump_seconds']} сек.",callback_data="duration")
     b.button(text="🎁 Приз перебива",callback_data="prize")
     b.button(text="📣 Опубликовать условия",callback_data="publish")
+    if c["raffle_on"] or c["bump_on"]:
+        b.button(text="⏹ Завершить ивент",callback_data="end_event")
     b.adjust(1)
     return b.as_markup()
 
@@ -222,14 +232,46 @@ async def stats(c):
     rows=await db_exec("SELECT COUNT(*),COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,),True)
     await c.message.answer(f"📊 Участников: {rows[0][0]}\n🎟️ Билетов: {rows[0][1]}")
 
-@dp.callback_query(F.data.startswith(("toggle_","limit","total_limit","photo","winners","description","duration","prize","publish")))
+@dp.callback_query(F.data.startswith(("toggle_","limit","total_limit","photo","winners","description","duration","prize","publish","end_event")))
 async def actions(c):
     cid=await selected(c.from_user.id); row=await chat_row(cid) if cid else None
     access=await db_exec("SELECT 1 FROM user_chats WHERE user_id=? AND chat_id=?",(c.from_user.id,cid),True) if cid else []
     if not row or not access:
         await c.answer("Нет доступа к выбранной группе. Открой «Мои группы».",show_alert=True); return
     action=c.data
-    if action=="toggle_raffle":
+    if action=="end_event":
+        messages=[]
+        if row["raffle_on"]:
+            await setv(cid,"raffle_on",0)
+            entries=await db_exec("SELECT user_id,username,count FROM tickets WHERE chat_id=?",(cid,),True)
+            pool=[uid for uid,username,count in entries for _ in range(count)]
+            winners=[]
+            remaining=list(entries)
+            for _ in range(min(row["winners"],len(remaining))):
+                chosen=random.choice(pool)
+                uid,username,count=next(item for item in remaining if item[0]==chosen)
+                winners.append((username,count))
+                pool=[candidate for candidate in pool if candidate!=chosen]
+                remaining=[item for item in remaining if item[0]!=chosen]
+            result="🏁 <b>Лотерея завершена досрочно!</b>"
+            if winners:
+                result+="\\n\\n🎉 <b>Победители:</b>\\n"+ "\\n".join(f"{i}. {html.escape(username)} — {count} билет(ов)" for i,(username,count) in enumerate(winners,1))
+            else:
+                result+="\\n\\nНедостаточно участников для выбора победителей."
+            messages.append(result)
+        if row["bump_on"]:
+            await setv(cid,"bump_on",0)
+            task=timers.pop(cid,None)
+            state=bump_states.pop(cid,None)
+            if task and not task.done():
+                task.cancel()
+            if state:
+                messages.append(f"⏹ <b>Перебив завершён досрочно!</b>\\nПобедитель: {state['name']}")
+            else:
+                messages.append("⏹ Перебив завершён досрочно.")
+        for message in messages:
+            await bot.send_message(cid,message,parse_mode="HTML")
+    elif action=="toggle_raffle":
         if not row["raffle_on"]:
             await db_exec("DELETE FROM tickets WHERE chat_id=?",(cid,))
             await setv(cid,"raffle_on",1)
@@ -309,8 +351,13 @@ async def issue_ticket(cid, uid, username, per_user_limit, total_limit, winners_
         cur=await db.execute("SELECT COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,))
         total=(await cur.fetchone())[0]
         if per_user_limit and old>=per_user_limit:
+            cur=await db.execute("SELECT warning_count FROM tickets WHERE chat_id=? AND user_id=?",(cid,uid))
+            warning_row=await cur.fetchone()
+            warning_count=warning_row[0] if warning_row else 0
+            if warning_count<2:
+                await db.execute("UPDATE tickets SET warning_count=warning_count+1 WHERE chat_id=? AND user_id=?",(cid,uid))
             await db.commit()
-            return {"issued":False,"reason":"user_limit","user_count":old}
+            return {"issued":False,"reason":"user_limit" if warning_count<2 else "user_limit_silent","user_count":old}
         if total_limit and total>=total_limit:
             await db.execute("UPDATE chats SET raffle_on=0 WHERE chat_id=?",(cid,))
             await db.commit()
@@ -356,6 +403,9 @@ async def bump_clock(cid, uid, name, msgid, duration):
             if left<=0:
                 try: await bot.send_message(cid,f"🏆 <b>Победа в перебивах!</b>\n{name} удержал последнее сообщение.",reply_to_message_id=msgid,parse_mode="HTML")
                 except Exception: pass
+                if bump_states.get(cid,{}).get("message_id")==msgid:
+                    bump_states.pop(cid,None)
+                    timers.pop(cid,None)
                 return
             await asyncio.sleep(1)
     except asyncio.CancelledError:
@@ -396,6 +446,7 @@ async def group_events(m):
     if c["bump_on"]:
         task=timers.get(m.chat.id)
         if task and not task.done(): task.cancel()
+        bump_states[m.chat.id]={"user_id":u.id,"name":html.escape(name),"message_id":m.message_id}
         timers[m.chat.id]=asyncio.create_task(bump_clock(m.chat.id,u.id,html.escape(name),m.message_id,int(c["bump_seconds"])))
 
 async def main():
