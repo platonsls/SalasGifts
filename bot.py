@@ -167,7 +167,7 @@ async def stats(c):
     rows=await db_exec("SELECT COUNT(*),COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,),True)
     await c.message.answer(f"📊 Участников: {rows[0][0]}\n🎟️ Билетов: {rows[0][1]}")
 
-@dp.callback_query(F.data.startswith(("toggle_","limit","winners","description","duration","prize","publish")))
+@dp.callback_query(F.data.startswith(("toggle_","limit","total_limit","photo","winners","description","duration","prize","publish")))
 async def actions(c):
     cid=await selected(c.from_user.id); row=await chat_row(cid) if cid else None
     if not row or row["admin_id"] != c.from_user.id:
