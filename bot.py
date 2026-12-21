@@ -79,7 +79,7 @@ def settings_kb(c):
 
 @dp.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def start(m):
-    await m.answer("🎁 <b>SalasGifts</b>\nДобавьте бота в группу, отключите Privacy Mode через @BotFather, выдайте права администратора и выполните /setup в группе. Затем настройте ивенты здесь.",parse_mode="HTML, reply_markup=main_kb())
+    await m.answer("🎁 <b>SalasGifts</b>\nДобавьте бота в группу, отключите Privacy Mode через @BotFather, выдайте права администратора и выполните /setup в группе. Затем настройте ивенты здесь.",parse_mode="HTML",reply_markup=main_kb())
 
 @dp.message(Command("setup"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def setup(m):
