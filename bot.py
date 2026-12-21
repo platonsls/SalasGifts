@@ -141,13 +141,6 @@ async def setup(m):
     try: await bot.send_message(m.from_user.id,"Группа подключена. Настройки доступны ниже.",reply_markup=main_kb())
     except Exception: pass
 
-@dp.callback_query()
-async def guard_callbacks(c):
-    if not await is_allowed(c.from_user.id):
-        await c.answer("⛔ Доступ закрыт.",show_alert=True)
-        return
-    await c.answer()
-
 @dp.callback_query(F.data == "connect")
 async def connect(c):
     await c.message.answer("Добавьте меня в группу, выдайте права администратора и выполните /setup от имени администратора.")
@@ -201,6 +194,13 @@ async def actions(c):
             await bot.send_message(cid,text,parse_mode="HTML")
     row=await chat_row(cid)
     await c.message.answer("⚙️ Настройки",reply_markup=settings_kb(row))
+
+@dp.callback_query()
+async def guard_callbacks(c):
+    if not await is_allowed(c.from_user.id):
+        await c.answer("⛔ Доступ закрыт.",show_alert=True)
+        return
+    await c.answer()
 
 @dp.message(F.chat.type == ChatType.PRIVATE)
 async def private_values(m):
