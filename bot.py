@@ -187,8 +187,11 @@ async def actions(c):
         if row["bump_on"]:
             text+=f"⚔️ <b>ПЕРЕБИВЫ</b>\nУдержите последнее сообщение {row['bump_seconds']} секунд и победите.\n"
             if row["bump_prize"]: text+="Приз: "+html.escape(row["bump_prize"])
-        if row["photo_file_id"]:
-            await bot.send_photo(cid,row["photo_file_id"],caption=text[:1024],parse_mode="HTML")
+        if row["photo_file_id"] and len(text)<=1024:
+            await bot.send_photo(cid,row["photo_file_id"],caption=text,parse_mode="HTML")
+        elif row["photo_file_id"]:
+            await bot.send_photo(cid,row["photo_file_id"])
+            await bot.send_message(cid,text,parse_mode="HTML")
         else:
             await bot.send_message(cid,text,parse_mode="HTML")
     row=await chat_row(cid)
@@ -251,16 +254,16 @@ async def issue_ticket(cid, uid, username, per_user_limit, total_limit, winners_
         drawn=None
         if total_limit and total>=total_limit:
             await db.execute("UPDATE chats SET raffle_on=0 WHERE chat_id=?",(cid,))
-            cur=await db.execute("SELECT username,count FROM tickets WHERE chat_id=?",(cid,))
+            cur=await db.execute("SELECT user_id,username,count FROM tickets WHERE chat_id=?",(cid,))
             entries=await cur.fetchall()
-            pool=[name for name,count in entries for _ in range(count)]
+            pool=[user_id for user_id,name,count in entries for _ in range(count)]
             drawn=[]
             for _ in range(min(winners_count,len(entries))):
                 chosen=random.choice(pool)
-                count=next(n for name,n in entries if name==chosen)
-                drawn.append({"username":chosen,"count":count})
-                pool=[name for name in pool if name!=chosen]
-                entries=[(name,n) for name,n in entries if name!=chosen]
+                user_id,name,count=next(row for row in entries if row[0]==chosen)
+                drawn.append({"username":name,"count":count})
+                pool=[candidate for candidate in pool if candidate!=chosen]
+                entries=[row for row in entries if row[0]!=chosen]
         await db.commit()
         return {"issued":True,"user_count":new,"winners":drawn}
 
