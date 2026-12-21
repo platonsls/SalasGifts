@@ -1,4 +1,4 @@
-import asyncio, logging, os, random, time
+import asyncio, html, logging, os, random, time
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, CallbackQuery
@@ -42,7 +42,17 @@ async def init_db():
         raffle_on INTEGER DEFAULT 0, description TEXT DEFAULT '',
         ticket_limit INTEGER DEFAULT 20, winners INTEGER DEFAULT 1,
         bump_on INTEGER DEFAULT 0, bump_seconds INTEGER DEFAULT 180,
-        bump_prize TEXT DEFAULT '')""")
+        bump_prize TEXT DEFAULT '',
+        total_ticket_limit INTEGER DEFAULT 100,
+        photo_file_id TEXT DEFAULT '')""")
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute("PRAGMA table_info(chats)")
+        columns = {r[1] for r in await cur.fetchall()}
+        if "total_ticket_limit" not in columns:
+            await db.execute("ALTER TABLE chats ADD COLUMN total_ticket_limit INTEGER DEFAULT 100")
+        if "photo_file_id" not in columns:
+            await db.execute("ALTER TABLE chats ADD COLUMN photo_file_id TEXT DEFAULT ''")
+        await db.commit()
     await db_exec("""CREATE TABLE IF NOT EXISTS tickets(
         chat_id INTEGER, user_id INTEGER, username TEXT, count INTEGER DEFAULT 0,
         PRIMARY KEY(chat_id,user_id))""")
@@ -62,7 +72,7 @@ async def selected(uid):
     return rows[0][0] if rows else None
 
 async def setv(cid, field, value):
-    allowed = {"raffle_on","description","ticket_limit","winners","bump_on","bump_seconds","bump_prize"}
+    allowed = {"raffle_on","description","ticket_limit","winners","bump_on","bump_seconds","bump_prize","total_ticket_limit","photo_file_id"}
     if field not in allowed: return
     await db_exec(f"UPDATE chats SET {field}=? WHERE chat_id=?", (value,cid))
 
@@ -78,9 +88,11 @@ def settings_kb(c):
     b=InlineKeyboardBuilder()
     b.button(text=f"🎟️ Лотерея: {'ВКЛ' if c['raffle_on'] else 'ВЫКЛ'}",callback_data="toggle_raffle")
     b.button(text=f"⚔️ Перебивы: {'ВКЛ' if c['bump_on'] else 'ВЫКЛ'}",callback_data="toggle_bump")
-    b.button(text=f"Лимит билетов: {c['ticket_limit'] or 'без лимита'}",callback_data="limit")
+    b.button(text=f"🎟️ Билетов всего: {c['total_ticket_limit'] or 'без лимита'}",callback_data="total_limit")
+    b.button(text=f"Лимит на участника: {c['ticket_limit'] or 'без лимита'}",callback_data="limit")
     b.button(text=f"Количество победителей: {c['winners']}",callback_data="winners")
     b.button(text="📝 Описание лотереи",callback_data="description")
+    b.button(text="🖼️ Фото публикации",callback_data="photo")
     b.button(text=f"⏱️ Длительность перебива: {c['bump_seconds']} сек.",callback_data="duration")
     b.button(text="🎁 Приз перебива",callback_data="prize")
     b.button(text="📣 Опубликовать условия",callback_data="publish")
@@ -163,41 +175,94 @@ async def actions(c):
     action=c.data
     if action=="toggle_raffle": await setv(cid,"raffle_on",1-row["raffle_on"])
     elif action=="toggle_bump": await setv(cid,"bump_on",1-row["bump_on"])
-    elif action in ("limit","winners","description","duration","prize"):
+    elif action in ("limit","total_limit","winners","description","duration","prize","photo"):
         pending[c.from_user.id]=(action,cid)
-        prompts={"limit":"Лимит билетов на участника (0 = без лимита):","winners":"Количество победителей (1–20):","description":"Описание лотереи (отправьте - чтобы очистить):","duration":"Длительность перебива в секундах (например 180):","prize":"Название приза перебива (или - чтобы очистить):"}
+        prompts={"limit":"Лимит билетов на одного участника (0 = без лимита):","total_limit":"Общее количество билетов в лотерее (0 = без лимита):","winners":"Количество победителей (1–20):","description":"Описание лотереи (отправьте - чтобы очистить):","duration":"Длительность перебива в секундах (например 180):","prize":"Название приза перебива (или - чтобы очистить):","photo":"Отправьте фото для публикации или «-», чтобы удалить фото."}
         await c.message.answer(prompts[action]); return
     elif action=="publish":
         row=await chat_row(cid)
         text="🎁 <b>SalasGifts — условия ивентов</b>\n\n"
         if row["raffle_on"]:
-            text+="🎟️ <b>ЛОТЕРЕЯ</b>\n"+(row["description"] or "Участвуйте и получайте билеты за сообщения.")+f"\nЗа каждое сообщение: 1 билет\nЛимит: {row['ticket_limit'] or 'без лимита'}\nПобедителей: {row['winners']}\n\n"
+            text+="🎟️ <b>ЛОТЕРЕЯ</b>\n"+html.escape(row["description"] or "Участвуйте и получайте билеты за сообщения.")+f"\nЗа каждое сообщение: 1 билет\nВсего билетов: {row['total_ticket_limit'] or 'без лимита'}\nЛимит на участника: {row['ticket_limit'] or 'без лимита'}\nПобедителей: {row['winners']}\n\n"
         if row["bump_on"]:
             text+=f"⚔️ <b>ПЕРЕБИВЫ</b>\nУдержите последнее сообщение {row['bump_seconds']} секунд и победите.\n"
-            if row["bump_prize"]: text+="Приз: "+row["bump_prize"]
-        await bot.send_message(cid,text,parse_mode="HTML")
+            if row["bump_prize"]: text+="Приз: "+html.escape(row["bump_prize"])
+        if row["photo_file_id"]:
+            await bot.send_photo(cid,row["photo_file_id"],caption=text[:1024],parse_mode="HTML")
+        else:
+            await bot.send_message(cid,text,parse_mode="HTML")
     row=await chat_row(cid)
     await c.message.answer("⚙️ Настройки",reply_markup=settings_kb(row))
 
 @dp.message(F.chat.type == ChatType.PRIVATE)
 async def private_values(m):
     if not m.from_user or not await is_allowed(m.from_user.id): return await access_denied(m)
-    if m.from_user.id not in pending or not m.text: return
+    if m.from_user.id not in pending: return
     action,cid=pending.pop(m.from_user.id)
     try:
-        if action in ("limit","winners","duration"):
+        if action=="photo":
+            if m.photo: await setv(cid,"photo_file_id",m.photo[-1].file_id)
+            elif m.text and m.text.strip()=="-": await setv(cid,"photo_file_id","")
+            else:
+                pending[m.from_user.id]=(action,cid)
+                await m.answer("Отправьте фотографию или «-» для удаления.")
+                return
+        elif action in ("limit","total_limit","winners","duration"):
+            if not m.text: raise ValueError()
             n=int(m.text)
-            if action=="limit" and n<0: raise ValueError()
+            if action in ("limit","total_limit") and n<0: raise ValueError()
             if action=="winners" and not 1<=n<=20: raise ValueError()
             if action=="duration" and not 10<=n<=86400: raise ValueError()
-            field={"limit":"ticket_limit","winners":"winners","duration":"bump_seconds"}[action]
+            field={"limit":"ticket_limit","total_limit":"total_ticket_limit","winners":"winners","duration":"bump_seconds"}[action]
             await setv(cid,field,n)
         else:
+            if not m.text: raise ValueError()
             field={"description":"description","prize":"bump_prize"}[action]
             await setv(cid,field,"" if m.text.strip()=="-" else m.text[:1000])
     except ValueError:
-        await m.answer("Некорректное значение. Откройте настройки и попробуйте снова."); return
+        pending[m.from_user.id]=(action,cid)
+        await m.answer("Некорректное значение. Попробуйте ещё раз."); return
     await m.answer("✅ Сохранено.",reply_markup=settings_kb(await chat_row(cid)))
+
+async def issue_ticket(cid, uid, username, per_user_limit, total_limit, winners_count):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur=await db.execute("SELECT raffle_on FROM chats WHERE chat_id=?",(cid,))
+        state=await cur.fetchone()
+        if not state or not state[0]:
+            await db.commit()
+            return {"issued":False,"reason":"closed"}
+        cur=await db.execute("SELECT count FROM tickets WHERE chat_id=? AND user_id=?",(cid,uid))
+        row=await cur.fetchone()
+        old=row[0] if row else 0
+        cur=await db.execute("SELECT COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,))
+        total=(await cur.fetchone())[0]
+        if per_user_limit and old>=per_user_limit:
+            await db.commit()
+            return {"issued":False,"reason":"user_limit","user_count":old}
+        if total_limit and total>=total_limit:
+            await db.execute("UPDATE chats SET raffle_on=0 WHERE chat_id=?",(cid,))
+            await db.commit()
+            return {"issued":False,"reason":"closed"}
+        new=old+1
+        await db.execute("""INSERT INTO tickets(chat_id,user_id,username,count) VALUES(?,?,?,?)
+            ON CONFLICT(chat_id,user_id) DO UPDATE SET username=excluded.username,count=excluded.count""",(cid,uid,username,new))
+        total+=1
+        drawn=None
+        if total_limit and total>=total_limit:
+            await db.execute("UPDATE chats SET raffle_on=0 WHERE chat_id=?",(cid,))
+            cur=await db.execute("SELECT username,count FROM tickets WHERE chat_id=?",(cid,))
+            entries=await cur.fetchall()
+            pool=[name for name,count in entries for _ in range(count)]
+            drawn=[]
+            for _ in range(min(winners_count,len(entries))):
+                chosen=random.choice(pool)
+                count=next(n for name,n in entries if name==chosen)
+                drawn.append({"username":chosen,"count":count})
+                pool=[name for name in pool if name!=chosen]
+                entries=[(name,n) for name,n in entries if name!=chosen]
+        await db.commit()
+        return {"issued":True,"user_count":new,"winners":drawn}
 
 async def bump_clock(cid, uid, name, msgid, duration):
     countdown=None
@@ -241,25 +306,30 @@ async def group_events(m):
         # Fail closed: if Telegram membership cannot be checked, do not count the event.
         return
     c=await chat_row(m.chat.id)
-    if not c or not m.text or m.text.startswith("/"): return
+    if not c or (m.text and m.text.startswith("/")): return
+    if not (m.text or m.photo or m.video or m.document or m.animation or m.voice or m.video_note): return
     u=m.from_user
     name="@"+u.username if u.username else u.full_name
     if c["raffle_on"]:
-        rows=await db_exec("SELECT count FROM tickets WHERE chat_id=? AND user_id=?",(m.chat.id,u.id),True)
-        old=rows[0][0] if rows else 0
-        if not c["ticket_limit"] or old<c["ticket_limit"]:
-            new=old+1
-            await db_exec("""INSERT INTO tickets(chat_id,user_id,username,count) VALUES(?,?,?,?)
-                ON CONFLICT(chat_id,user_id) DO UPDATE SET username=excluded.username,count=excluded.count""",(m.chat.id,u.id,name,new))
-            try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {new}.")
+        result=await issue_ticket(m.chat.id,u.id,name,c["ticket_limit"],c["total_ticket_limit"],c["winners"])
+        if result["issued"]:
+            try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {result['user_count']}.")
             except Exception: pass
-        elif old==c["ticket_limit"]:
-            try: await m.reply(f"⚠️ Вы достигли лимита билетов: {old}.")
+        elif result["reason"]=="user_limit":
+            try: await m.reply(f"⚠️ Вы достигли лимита билетов: {result['user_count']}.")
+            except Exception: pass
+        if result.get("winners") is not None:
+            lines=["🏁 <b>Лотерея завершена! Все билеты разобраны.</b>",""]
+            if result["winners"]:
+                lines.append("🎉 <b>Победители:</b>")
+                lines.extend(f"{i}. {html.escape(w['username'])} — {w['count']} билет(ов)" for i,w in enumerate(result["winners"],1))
+            else: lines.append("Недостаточно участников для выбора победителей.")
+            try: await m.reply("\n".join(lines),parse_mode="HTML")
             except Exception: pass
     if c["bump_on"]:
         task=timers.get(m.chat.id)
         if task and not task.done(): task.cancel()
-        timers[m.chat.id]=asyncio.create_task(bump_clock(m.chat.id,u.id,name,m.message_id,int(c["bump_seconds"])))
+        timers[m.chat.id]=asyncio.create_task(bump_clock(m.chat.id,u.id,html.escape(name),m.message_id,int(c["bump_seconds"])))
 
 async def main():
     await init_db()
