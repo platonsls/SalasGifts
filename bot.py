@@ -1,7 +1,7 @@
 import asyncio, html, logging, os, random, time
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.enums import ChatType
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
@@ -341,6 +341,17 @@ async def group_events(m):
 
 async def main():
     await init_db()
+    # Publish commands in Telegram's slash-command menu.
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Открыть главное меню"),
+        BotCommand(command="setup", description="Подключить группу (для администраторов)"),
+    ], scope=BotCommandScopeDefault())
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Открыть главное меню"),
+        BotCommand(command="setup", description="Подключить группу"),
+        BotCommand(command="grant", description="Разрешить доступ: /grant ID"),
+        BotCommand(command="revoke", description="Запретить доступ: /revoke ID"),
+    ], scope=BotCommandScopeChat(chat_id=OWNER_ID))
     logging.info("SalasGifts polling started")
     await dp.start_polling(bot)
 
