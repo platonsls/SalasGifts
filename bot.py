@@ -85,6 +85,11 @@ async def init_db():
         PRIMARY KEY(chat_id,user_id))""")
     await db_exec("""CREATE TABLE IF NOT EXISTS selected(
         user_id INTEGER PRIMARY KEY, chat_id INTEGER)""")
+    await db_exec("""CREATE TABLE IF NOT EXISTS user_chats(
+        user_id INTEGER, chat_id INTEGER, PRIMARY KEY(user_id,chat_id))""")
+    # Preserve groups connected before multi-group support.
+    await db_exec("""INSERT OR IGNORE INTO user_chats(user_id,chat_id)
+        SELECT user_id,chat_id FROM selected""")
     await db_exec("""CREATE TABLE IF NOT EXISTS allowed_users(
         user_id INTEGER PRIMARY KEY, added_by INTEGER)""")
 
@@ -105,6 +110,7 @@ async def setv(cid, field, value):
 
 def main_kb():
     b=InlineKeyboardBuilder()
+    b.button(text="📋 Мои группы", callback_data="my_groups")
     b.button(text="⚙️ Настройки", callback_data="settings")
     b.button(text="📊 Статистика", callback_data="stats")
     b.button(text="➕ Как подключить группу", callback_data="connect")
@@ -163,6 +169,7 @@ async def setup(m):
     await db_exec("""INSERT INTO chats(chat_id,title,admin_id) VALUES(?,?,?)
         ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,admin_id=excluded.admin_id""",
         (m.chat.id,m.chat.title or "Группа",m.from_user.id))
+    await db_exec("INSERT OR IGNORE INTO user_chats(user_id,chat_id) VALUES(?,?)",(m.from_user.id,m.chat.id))
     await db_exec("INSERT INTO selected(user_id,chat_id) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id",(m.from_user.id,m.chat.id))
     await m.reply("✅ Группа подключена. Откройте ЛС с ботом и нажмите /start.")
     try: await bot.send_message(m.from_user.id,"Группа подключена. Настройки доступны ниже.",reply_markup=main_kb())
@@ -172,26 +179,55 @@ async def setup(m):
 async def connect(c):
     await c.message.answer("Добавьте меня в группу, выдайте права администратора и выполните /setup от имени администратора.")
 
+@dp.callback_query(F.data == "my_groups")
+async def my_groups(c):
+    rows=await db_exec("""SELECT ch.chat_id,ch.title
+        FROM user_chats uc JOIN chats ch ON ch.chat_id=uc.chat_id
+        WHERE uc.user_id=? ORDER BY ch.title""",(c.from_user.id,),True)
+    if not rows:
+        await c.message.answer("Пока нет подключённых групп. Добавь бота в группу, выдай ему права администратора и выполни там /setup.")
+        return
+    b=InlineKeyboardBuilder()
+    for chat_id,title in rows:
+        b.button(text=f"📍 {title}",callback_data=f"choose_group:{chat_id}")
+    b.adjust(1)
+    await c.message.answer("📋 Твои группы. Выбери группу для управления:",reply_markup=b.as_markup())
+
+@dp.callback_query(F.data.startswith("choose_group:"))
+async def choose_group(c):
+    try: cid=int(c.data.split(":",1)[1])
+    except ValueError:
+        await c.answer("Некорректная группа.",show_alert=True); return
+    rows=await db_exec("SELECT 1 FROM user_chats WHERE user_id=? AND chat_id=?",(c.from_user.id,cid),True)
+    if not rows:
+        await c.answer("У тебя нет доступа к этой группе.",show_alert=True); return
+    await db_exec("INSERT INTO selected(user_id,chat_id) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id",(c.from_user.id,cid))
+    row=await chat_row(cid)
+    await c.message.answer(f"✅ Выбрана группа: {row['title']}\nТеперь можно открыть настройки.",reply_markup=main_kb())
+
 @dp.callback_query(F.data == "settings")
 async def settings(c):
     cid=await selected(c.from_user.id)
     row=await chat_row(cid) if cid else None
-    if not row or row["admin_id"] != c.from_user.id:
-        await c.answer("Сначала выполните /setup в своей группе.",show_alert=True); return
+    access=await db_exec("SELECT 1 FROM user_chats WHERE user_id=? AND chat_id=?",(c.from_user.id,cid),True) if cid else []
+    if not row or not access:
+        await c.answer("Сначала подключи группу через /setup, затем выбери её в «Мои группы».",show_alert=True); return
     await c.message.answer(f"⚙️ Настройки: {row['title']}",reply_markup=settings_kb(row))
 
 @dp.callback_query(F.data == "stats")
 async def stats(c):
     cid=await selected(c.from_user.id)
-    if not cid: await c.answer("Сначала подключите группу.",show_alert=True); return
+    access=await db_exec("SELECT 1 FROM user_chats WHERE user_id=? AND chat_id=?",(c.from_user.id,cid),True) if cid else []
+    if not cid or not access: await c.answer("Сначала подключите и выберите группу в «Мои группы».",show_alert=True); return
     rows=await db_exec("SELECT COUNT(*),COALESCE(SUM(count),0) FROM tickets WHERE chat_id=?",(cid,),True)
     await c.message.answer(f"📊 Участников: {rows[0][0]}\n🎟️ Билетов: {rows[0][1]}")
 
 @dp.callback_query(F.data.startswith(("toggle_","limit","total_limit","photo","winners","description","duration","prize","publish")))
 async def actions(c):
     cid=await selected(c.from_user.id); row=await chat_row(cid) if cid else None
-    if not row or row["admin_id"] != c.from_user.id:
-        await c.answer("Нет подключённой группы.",show_alert=True); return
+    access=await db_exec("SELECT 1 FROM user_chats WHERE user_id=? AND chat_id=?",(c.from_user.id,cid),True) if cid else []
+    if not row or not access:
+        await c.answer("Нет доступа к выбранной группе. Открой «Мои группы».",show_alert=True); return
     action=c.data
     if action=="toggle_raffle":
         if not row["raffle_on"]:
