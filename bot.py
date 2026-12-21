@@ -18,6 +18,33 @@ bot = Bot(TOKEN)
 dp = Dispatcher()
 pending = {}
 timers = {}
+# Cache group member roles briefly to avoid one Telegram API call per message.
+member_role_cache = {}
+member_role_locks = {}
+
+async def is_group_admin(chat_id, user_id):
+    key=(chat_id,user_id)
+    now=time.monotonic()
+    cached=member_role_cache.get(key)
+    if cached and now-cached[1] < 60:
+        return cached[0]
+    lock=member_role_locks.setdefault(key,asyncio.Lock())
+    async with lock:
+        now=time.monotonic()
+        cached=member_role_cache.get(key)
+        if cached and now-cached[1] < 60:
+            return cached[0]
+        try:
+            member=await bot.get_chat_member(chat_id,user_id)
+            is_admin=member.status in ("administrator","creator")
+            member_role_cache[key]=(is_admin,time.monotonic())
+            return is_admin
+        except Exception:
+            # Reuse a previously verified role during a transient Telegram API error.
+            if cached:
+                return cached[0]
+            logging.exception("Could not verify group role for user %s in chat %s",user_id,chat_id)
+            return None
 
 async def db_exec(sql, args=(), fetch=False):
     async with aiosqlite.connect(DB) as db:
@@ -306,13 +333,9 @@ async def group_events(m):
     if not m.from_user or m.from_user.is_bot: return
     # Owner is never an event participant.
     if m.from_user.id == OWNER_ID: return
-    # Do not process administrators or the group creator at all.
-    try:
-        member = await bot.get_chat_member(m.chat.id, m.from_user.id)
-        if member.status in ("administrator", "creator"): return
-    except Exception:
-        # Fail closed: if Telegram membership cannot be checked, do not count the event.
-        return
+    # Use a short-lived role cache instead of calling Telegram for every message.
+    admin_status=await is_group_admin(m.chat.id,m.from_user.id)
+    if admin_status is None or admin_status: return
     c=await chat_row(m.chat.id)
     if not c or (m.text and m.text.startswith("/")): return
     if not (m.text or m.photo or m.video or m.document or m.animation or m.voice or m.video_note): return
