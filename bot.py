@@ -240,6 +240,7 @@ async def actions(c):
         await c.answer("Нет доступа к выбранной группе. Открой «Мои группы».",show_alert=True); return
     action=c.data
     if action=="end_event":
+        await c.answer("Завершаю активные ивенты…")
         messages=[]
         if row["raffle_on"]:
             await setv(cid,"raffle_on",0)
@@ -255,7 +256,7 @@ async def actions(c):
                 remaining=[item for item in remaining if item[0]!=chosen]
             result="🏁 <b>Лотерея завершена досрочно!</b>"
             if winners:
-                result+="\\n\\n🎉 <b>Победители:</b>\\n"+ "\\n".join(f"{i}. {html.escape(username)} — {count} билет(ов)" for i,(username,count) in enumerate(winners,1))
+                result+="\n\n🎉 <b>Победители:</b>\n"+ "\n".join(f"{i}. {html.escape(username)} — {count} билет(ов)" for i,(username,count) in enumerate(winners,1))
             else:
                 result+="\\n\\nНедостаточно участников для выбора победителей."
             messages.append(result)
@@ -266,7 +267,7 @@ async def actions(c):
             if task and not task.done():
                 task.cancel()
             if state:
-                messages.append(f"⏹ <b>Перебив завершён досрочно!</b>\\nПобедитель: {state['name']}")
+                messages.append(f"⏹ <b>Перебив завершён досрочно!</b>\nПобедитель: {state['name']}")
             else:
                 messages.append("⏹ Перебив завершён досрочно.")
         for message in messages:
