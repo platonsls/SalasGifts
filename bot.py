@@ -173,7 +173,12 @@ async def actions(c):
     if not row or row["admin_id"] != c.from_user.id:
         await c.answer("Нет подключённой группы.",show_alert=True); return
     action=c.data
-    if action=="toggle_raffle": await setv(cid,"raffle_on",1-row["raffle_on"])
+    if action=="toggle_raffle":
+        if not row["raffle_on"]:
+            await db_exec("DELETE FROM tickets WHERE chat_id=?",(cid,))
+            await setv(cid,"raffle_on",1)
+        else:
+            await setv(cid,"raffle_on",0)
     elif action=="toggle_bump": await setv(cid,"bump_on",1-row["bump_on"])
     elif action in ("limit","total_limit","winners","description","duration","prize","photo"):
         pending[c.from_user.id]=(action,cid)
