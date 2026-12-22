@@ -459,7 +459,8 @@ async def reroll(m):
 
 @dp.message(F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def group_events(m):
-    if not m.from_user or m.from_user.is_bot: return
+    # Messages sent on behalf of a channel/chat are not individual participants.
+    if m.sender_chat or not m.from_user or m.from_user.is_bot: return
     # Owner is never an event participant.
     if m.from_user.id == OWNER_ID: return
     # Use a short-lived role cache instead of calling Telegram for every message.
