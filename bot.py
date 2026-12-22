@@ -467,7 +467,7 @@ async def group_events(m):
     if admin_status is None or admin_status: return
     c=await chat_row(m.chat.id)
     if not c or (m.text and m.text.startswith("/")): return
-    if not (m.text or m.photo or m.video or m.document or m.animation or m.voice or m.video_note): return
+    if not (m.text or m.photo or m.video or m.document or m.animation or m.sticker or m.voice or m.video_note): return
     u=m.from_user
     name="@"+u.username if u.username else u.full_name
     if c["raffle_on"]:
