@@ -422,6 +422,49 @@ async def bump_clock(cid, uid, name, msgid, duration):
             except Exception: pass
         raise
 
+@dp.message(Command("ticket"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
+async def manual_ticket(m):
+    if not m.from_user:
+        return
+    admin = await bot.get_chat_member(m.chat.id, m.from_user.id)
+    if admin.status not in ("administrator", "creator"):
+        return await m.reply("⛔ Выдать билет может только администратор группы.")
+    if not m.reply_to_message or not m.reply_to_message.from_user:
+        return await m.reply("Использование: ответьте на сообщение участника командой /ticket.")
+    target = m.reply_to_message.from_user
+    if target.is_bot or target.id == OWNER_ID or m.reply_to_message.sender_chat:
+        return await m.reply("⛔ Этому отправителю нельзя выдать билет.")
+    target_admin = await is_group_admin(m.chat.id, target.id)
+    if target_admin is None:
+        return await m.reply("⚠️ Не удалось проверить статус участника. Попробуйте ещё раз.")
+    if target_admin:
+        return await m.reply("⛔ Администраторы группы не участвуют в лотерее.")
+    c = await chat_row(m.chat.id)
+    if not c:
+        return await m.reply("Сначала подключите группу командой /setup.")
+    if not c["raffle_on"]:
+        return await m.reply("Сейчас лотерея выключена.")
+    username = "@" + target.username if target.username else target.full_name
+    result = await issue_ticket(m.chat.id, target.id, username, c["ticket_limit"], c["total_ticket_limit"], c["winners"])
+    if not result["issued"]:
+        if result["reason"] == "user_limit":
+            return await m.reply(f"⚠️ У участника уже максимальное количество билетов: {result['user_count']}.")
+        if result["reason"] == "user_limit_silent":
+            return await m.reply("Участник достиг лимита билетов.")
+        return await m.reply("Лотерея уже завершена или достигнут общий лимит билетов.")
+    if result.get("winners") is not None:
+        await db_exec("DELETE FROM raffle_winners WHERE chat_id=?", (m.chat.id,))
+        for position, winner in enumerate(result["winners"], 1):
+            await db_exec("INSERT INTO raffle_winners(chat_id,position,user_id,username,count) VALUES(?,?,?,?,?)",
+                          (m.chat.id, position, winner["user_id"], winner["username"], winner["count"]))
+        lines = ["🏁 <b>Лотерея завершена! Все билеты разобраны.</b>", "", "🎉 <b>Победители:</b>"]
+        if result["winners"]:
+            lines.extend(f"{i}. {html.escape(w['username'])} — {w['count']} билет(ов)" for i, w in enumerate(result["winners"], 1))
+        else:
+            lines.append("Недостаточно участников для выбора победителей.")
+        return await m.reply("\\n".join(lines), parse_mode="HTML")
+    await m.reply(f"🎟️ Администратор выдал билет участнику {html.escape(username)}. Всего у него: {result['user_count']}.", parse_mode="HTML")
+
 @dp.message(Command("reroll"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def reroll(m):
     if not m.from_user:
@@ -508,6 +551,7 @@ async def main():
         BotCommand(command="start", description="Открыть главное меню"),
         BotCommand(command="setup", description="Подключить группу (для администраторов)"),
         BotCommand(command="reroll", description="Переиграть победителя лотереи"),
+        BotCommand(command="ticket", description="Выдать билет участнику (ответом на сообщение)"),
     ], scope=BotCommandScopeDefault())
     await bot.set_my_commands([
         BotCommand(command="start", description="Открыть главное меню"),
