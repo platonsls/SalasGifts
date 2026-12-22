@@ -91,6 +91,9 @@ async def init_db():
         if "warning_count" not in ticket_columns:
             await db.execute("ALTER TABLE tickets ADD COLUMN warning_count INTEGER DEFAULT 0")
         await db.commit()
+    await db_exec("""CREATE TABLE IF NOT EXISTS raffle_winners(
+        chat_id INTEGER, position INTEGER, user_id INTEGER, username TEXT, count INTEGER,
+        PRIMARY KEY(chat_id,position))""")
     await db_exec("""CREATE TABLE IF NOT EXISTS selected(
         user_id INTEGER PRIMARY KEY, chat_id INTEGER)""")
     await db_exec("""CREATE TABLE IF NOT EXISTS user_chats(
@@ -251,12 +254,15 @@ async def actions(c):
             for _ in range(min(row["winners"],len(remaining))):
                 chosen=random.choice(pool)
                 uid,username,count=next(item for item in remaining if item[0]==chosen)
-                winners.append((username,count))
+                winners.append((uid,username,count))
                 pool=[candidate for candidate in pool if candidate!=chosen]
                 remaining=[item for item in remaining if item[0]!=chosen]
+            await db_exec("DELETE FROM raffle_winners WHERE chat_id=?",(cid,))
+            for position,(uid,username,count) in enumerate(winners,1):
+                await db_exec("INSERT INTO raffle_winners(chat_id,position,user_id,username,count) VALUES(?,?,?,?,?)",(cid,position,uid,username,count))
             result="🏁 <b>Лотерея завершена досрочно!</b>"
             if winners:
-                result+="\n\n🎉 <b>Победители:</b>\n"+ "\n".join(f"{i}. {html.escape(username)} — {count} билет(ов)" for i,(username,count) in enumerate(winners,1))
+                result+="\n\n🎉 <b>Победители:</b>\n"+ "\n".join(f"{i}. {html.escape(username)} — {count} билет(ов)" for i,(uid,username,count) in enumerate(winners,1))
             else:
                 result+="\\n\\nНедостаточно участников для выбора победителей."
             messages.append(result)
@@ -275,6 +281,7 @@ async def actions(c):
     elif action=="toggle_raffle":
         if not row["raffle_on"]:
             await db_exec("DELETE FROM tickets WHERE chat_id=?",(cid,))
+            await db_exec("DELETE FROM raffle_winners WHERE chat_id=?",(cid,))
             await setv(cid,"raffle_on",1)
         else:
             await setv(cid,"raffle_on",0)
@@ -377,7 +384,7 @@ async def issue_ticket(cid, uid, username, per_user_limit, total_limit, winners_
             for _ in range(min(winners_count,len(entries))):
                 chosen=random.choice(pool)
                 user_id,name,count=next(row for row in entries if row[0]==chosen)
-                drawn.append({"username":name,"count":count})
+                drawn.append({"user_id":user_id,"username":name,"count":count})
                 pool=[candidate for candidate in pool if candidate!=chosen]
                 entries=[row for row in entries if row[0]!=chosen]
         await db.commit()
@@ -415,6 +422,41 @@ async def bump_clock(cid, uid, name, msgid, duration):
             except Exception: pass
         raise
 
+@dp.message(Command("reroll"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
+async def reroll(m):
+    if not m.from_user:
+        return
+    member=await bot.get_chat_member(m.chat.id,m.from_user.id)
+    if member.status not in ("administrator","creator"):
+        return await m.reply("⛔ Переиграть победителя может только администратор группы.")
+    chat=await chat_row(m.chat.id)
+    if not chat:
+        return await m.reply("Сначала подключите группу командой /setup.")
+    if chat["raffle_on"]:
+        return await m.reply("Сначала завершите текущую лотерею.")
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur=await db.execute("SELECT position,user_id,username FROM raffle_winners WHERE chat_id=? ORDER BY position DESC LIMIT 1",(m.chat.id,))
+        previous=await cur.fetchone()
+        if not previous:
+            await db.rollback()
+            return await m.reply("Нет сохранённого победителя для переигровки. Переигровка доступна для розыгрышей, завершённых после обновления бота.")
+        position,old_uid,old_name=previous
+        cur=await db.execute("SELECT user_id,username,count FROM tickets WHERE chat_id=? AND count>0",(m.chat.id,))
+        entries=await cur.fetchall()
+        cur=await db.execute("SELECT user_id FROM raffle_winners WHERE chat_id=? AND position<>?",(m.chat.id,position))
+        excluded={row[0] for row in await cur.fetchall()}
+        eligible=[entry for entry in entries if entry[0] not in excluded and entry[0]!=old_uid]
+        pool=[uid for uid,username,count in eligible for _ in range(count)]
+        if not pool:
+            await db.rollback()
+            return await m.reply("Нет других участников с билетами для выбора нового победителя.")
+        new_uid=random.choice(pool)
+        new_entry=next(entry for entry in eligible if entry[0]==new_uid)
+        await db.execute("UPDATE raffle_winners SET user_id=?,username=?,count=? WHERE chat_id=? AND position=?",(new_entry[0],new_entry[1],new_entry[2],m.chat.id,position))
+        await db.commit()
+    await m.reply(f"🔄 <b>Победитель переигран!</b>\nПредыдущий: {html.escape(old_name)}\nНовый победитель: {html.escape(new_entry[1])} — {new_entry[2]} билет(ов).",parse_mode="HTML")
+
 @dp.message(F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def group_events(m):
     if not m.from_user or m.from_user.is_bot: return
@@ -446,6 +488,10 @@ async def group_events(m):
                 lines.append("🎉 <b>Победители:</b>")
                 lines.extend(f"{i}. {html.escape(w['username'])} — {w['count']} билет(ов)" for i,w in enumerate(result["winners"],1))
             else: lines.append("Недостаточно участников для выбора победителей.")
+            if result["winners"]:
+                await db_exec("DELETE FROM raffle_winners WHERE chat_id=?",(m.chat.id,))
+                for position,winner in enumerate(result["winners"],1):
+                    await db_exec("INSERT INTO raffle_winners(chat_id,position,user_id,username,count) VALUES(?,?,?,?,?)",(m.chat.id,position,winner["user_id"],winner["username"],winner["count"]))
             try: await m.reply("\n".join(lines),parse_mode="HTML")
             except Exception: pass
     if c["bump_on"]:
@@ -460,6 +506,7 @@ async def main():
     await bot.set_my_commands([
         BotCommand(command="start", description="Открыть главное меню"),
         BotCommand(command="setup", description="Подключить группу (для администраторов)"),
+        BotCommand(command="reroll", description="Переиграть победителя лотереи"),
     ], scope=BotCommandScopeDefault())
     await bot.set_my_commands([
         BotCommand(command="start", description="Открыть главное меню"),
