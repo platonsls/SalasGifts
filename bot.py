@@ -387,8 +387,9 @@ async def issue_ticket(cid, uid, username, per_user_limit, total_limit, winners_
                 drawn.append({"user_id":user_id,"username":name,"count":count})
                 pool=[candidate for candidate in pool if candidate!=chosen]
                 entries=[row for row in entries if row[0]!=chosen]
+        remaining_tickets = max(0, total_limit - total) if total_limit else None
         await db.commit()
-        return {"issued":True,"user_count":new,"winners":drawn}
+        return {"issued":True,"user_count":new,"total_count":total,"remaining_tickets":remaining_tickets,"winners":drawn}
 
 async def bump_clock(cid, uid, name, msgid, duration):
     countdown=None
@@ -452,18 +453,20 @@ async def manual_ticket(m):
         if result["reason"] == "user_limit_silent":
             return await m.reply("Участник достиг лимита билетов.")
         return await m.reply("Лотерея уже завершена или достигнут общий лимит билетов.")
+    remaining_text = (f"Осталось билетов: {result['remaining_tickets']}" if result["remaining_tickets"] is not None else "Осталось билетов: без общего лимита")
+    ticket_text = f"🎟️ Администратор выдал билет участнику {html.escape(username)}. Всего у него: {result['user_count']}.\\n{remaining_text}."
     if result.get("winners") is not None:
         await db_exec("DELETE FROM raffle_winners WHERE chat_id=?", (m.chat.id,))
         for position, winner in enumerate(result["winners"], 1):
             await db_exec("INSERT INTO raffle_winners(chat_id,position,user_id,username,count) VALUES(?,?,?,?,?)",
                           (m.chat.id, position, winner["user_id"], winner["username"], winner["count"]))
-        lines = ["🏁 <b>Лотерея завершена! Все билеты разобраны.</b>", "", "🎉 <b>Победители:</b>"]
+        lines = [ticket_text, "", "🏁 <b>Лотерея завершена! Все билеты разобраны.</b>", "", "🎉 <b>Победители:</b>"]
         if result["winners"]:
             lines.extend(f"{i}. {html.escape(w['username'])} — {w['count']} билет(ов)" for i, w in enumerate(result["winners"], 1))
         else:
             lines.append("Недостаточно участников для выбора победителей.")
         return await m.reply("\\n".join(lines), parse_mode="HTML")
-    await m.reply(f"🎟️ Администратор выдал билет участнику {html.escape(username)}. Всего у него: {result['user_count']}.", parse_mode="HTML")
+    await m.reply(ticket_text, parse_mode="HTML")
 
 @dp.message(Command("reroll"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
 async def reroll(m):
@@ -520,8 +523,9 @@ async def group_events(m):
             # The event may have been ended after issue_ticket committed but
             # before this reply was sent. Do not announce a ticket for a closed raffle.
             current_chat = await chat_row(m.chat.id)
-            if result.get("winners") is None and current_chat and current_chat["raffle_on"]:
-                try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {result['user_count']}.")
+            if current_chat and (current_chat["raffle_on"] or result.get("winners") is not None):
+                remaining_text = (f"Осталось билетов: {result['remaining_tickets']}" if result["remaining_tickets"] is not None else "Осталось билетов: без общего лимита")
+                try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {result['user_count']}.\\n{remaining_text}.")
                 except Exception: pass
         elif result["reason"]=="user_limit":
             try: await m.reply(f"⚠️ Вы достигли лимита билетов: {result['user_count']}.")
