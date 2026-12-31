@@ -264,7 +264,7 @@ async def actions(c):
             if winners:
                 result+="\n\n🎉 <b>Победители:</b>\n"+ "\n".join(f"{i}. {html.escape(username)} — {count} билет(ов)" for i,(uid,username,count) in enumerate(winners,1))
             else:
-                result+="\\n\\nНедостаточно участников для выбора победителей."
+                result+="\n\nНедостаточно участников для выбора победителей."
             messages.append(result)
         if row["bump_on"]:
             await setv(cid,"bump_on",0)
@@ -454,7 +454,7 @@ async def manual_ticket(m):
             return await m.reply("Участник достиг лимита билетов.")
         return await m.reply("Лотерея уже завершена или достигнут общий лимит билетов.")
     remaining_text = (f"Осталось билетов: {result['remaining_tickets']}" if result["remaining_tickets"] is not None else "Осталось билетов: без общего лимита")
-    ticket_text = f"🎟️ Администратор выдал билет участнику {html.escape(username)}. Всего у него: {result['user_count']}.\\n{remaining_text}."
+    ticket_text = f"🎟️ Администратор выдал билет участнику {html.escape(username)}. Всего у него: {result['user_count']}.\n{remaining_text}."
     if result.get("winners") is not None:
         await db_exec("DELETE FROM raffle_winners WHERE chat_id=?", (m.chat.id,))
         for position, winner in enumerate(result["winners"], 1):
@@ -465,7 +465,7 @@ async def manual_ticket(m):
             lines.extend(f"{i}. {html.escape(w['username'])} — {w['count']} билет(ов)" for i, w in enumerate(result["winners"], 1))
         else:
             lines.append("Недостаточно участников для выбора победителей.")
-        return await m.reply("\\n".join(lines), parse_mode="HTML")
+        return await m.reply("\n".join(lines), parse_mode="HTML")
     await m.reply(ticket_text, parse_mode="HTML")
 
 @dp.message(Command("reroll"), F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
@@ -525,7 +525,7 @@ async def group_events(m):
             current_chat = await chat_row(m.chat.id)
             if current_chat and (current_chat["raffle_on"] or result.get("winners") is not None):
                 remaining_text = (f"Осталось билетов: {result['remaining_tickets']}" if result["remaining_tickets"] is not None else "Осталось билетов: без общего лимита")
-                try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {result['user_count']}.\\n{remaining_text}.")
+                try: await m.reply(f"🎟️ Вам начислен 1 билет! Всего у вас: {result['user_count']}.\n{remaining_text}.")
                 except Exception: pass
         elif result["reason"]=="user_limit":
             try: await m.reply(f"⚠️ Вы достигли лимита билетов: {result['user_count']}.")
